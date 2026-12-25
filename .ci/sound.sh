@@ -93,6 +93,15 @@ ASSERT expect <<- DONE
 	    }
 	}
 
+	expect "# "
+	send "arecord -l\r"
+	expect {
+	    "VirtIO SoundCard" {}
+	    timeout {
+	        exit 5
+	    }
+	}
+
 	# Exercise the PCM playback path with a bounded single loop. Use an
 	# explicitly sized buffer to tolerate scheduling jitter on shared CI runners.
 	expect "# "
@@ -136,6 +145,22 @@ ASSERT expect <<- DONE
 	    }
 	    timeout {
 	        exit 6
+	    }
+	}
+
+	# Exercise the PCM capture path with a bounded single loop. Use an
+	# explicitly sized buffer to tolerate scheduling jitter on shared CI runners.
+	expect "# "
+	set timeout 60
+	send "arecord -D hw:0,0 -c 1 -r 48000 -f S16_LE -B 1200000 -F 300000 -d 1 /dev/null; echo ARECORD_TEST_RC:\\\$?\r"
+
+	expect {
+	    "ARECORD_TEST_RC:0" {}
+	    -re {ARECORD_TEST_RC:([1-9][0-9]*)} {
+	        exit 7
+	    }
+	    timeout {
+	        exit 7
 	    }
 	}
 

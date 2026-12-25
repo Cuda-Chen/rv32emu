@@ -14,7 +14,7 @@
 #include "utils.h"
 #include "virtio.h"
 
-#define VSND_DEV_CNT_MAX 1
+#define VSND_DEV_CNT_MAX 2
 #define VSND_QUEUE_NUM_MAX 1024
 #define VSND_QUEUE_COUNT 4
 #define VSND_QUEUE (vsnd->queues[vsnd->queue_sel])
@@ -320,12 +320,24 @@ typedef struct {
 
     pthread_mutex_t tx_process_mutex;
 
+    /* TO-DO: RX use these actually */
+    pthread_mutex_t rx_mutex;
+    pthread_cond_t rx_cond;
+    bool rx_ev_notify;
+    bool rx_thread_stop;
+    bool rx_thread_started;
+    pthread_t rx_thread;
+
+    pthread_mutex_t rx_process_mutex;
+
     /*
-     * Finished TX requests waiting for the emulator thread to publish
+     * Finished requests waiting for the emulator thread to publish
      * their status and used-ring entries to guest memory.
      */
-    pthread_mutex_t completed_mutex;
-    struct list_head completed_queue;
+    pthread_mutex_t tx_completed_mutex;
+    struct list_head tx_completed_queue;
+    pthread_mutex_t rx_completed_mutex;
+    struct list_head rx_completed_queue;
 
     bool pa_initialized;
     virtio_snd_state_t *vsnd;
@@ -334,6 +346,8 @@ typedef struct {
 typedef enum {
     VSND_CANCEL_DRAIN_TX,
     VSND_CANCEL_TX_QUIESCED,
+    VSND_CANCEL_DRAIN_RX,
+    VSND_CANCEL_RX_QUIESCED,
 } vsnd_cancel_mode_t;
 
 typedef union {
@@ -379,7 +393,7 @@ static inline uint32_t vsnd_min(uint32_t a, uint32_t b)
     return a < b ? a : b;
 }
 
-static bool vsnd_stream_accepts_tx(uint32_t code)
+static bool vsnd_stream_sccepts_io(uint32_t code)
 {
     return code == VIRTIO_SND_R_PCM_PREPARE || code == VIRTIO_SND_R_PCM_START ||
            code == VIRTIO_SND_R_PCM_STOP;
@@ -420,14 +434,14 @@ static void vsnd_completed_push(virtio_snd_state_t *vsnd,
                                 vsnd_buf_queue_node_t *node)
 {
     virtio_snd_priv_t *p = vsnd_priv(vsnd);
-    pthread_mutex_lock(&p->completed_mutex);
+    pthread_mutex_lock(&p->tx_completed_mutex);
 
     /*
      * Newest entries are inserted at the head; the emulator thread
      * removes the oldest entry from the tail.
      */
-    list_add(&node->q, &p->completed_queue);
-    pthread_mutex_unlock(&p->completed_mutex);
+    list_add(&node->q, &p->tx_completed_queue);
+    pthread_mutex_unlock(&p->tx_completed_mutex);
 }
 
 static bool vsnd_queue_completion(virtio_snd_state_t *vsnd,
@@ -489,27 +503,28 @@ static bool vsnd_completion_due(virtio_snd_priv_t *p,
     return true;
 }
 
-static vsnd_buf_queue_node_t *vsnd_completed_pop(virtio_snd_state_t *vsnd,
-                                                 uint64_t now_cycle)
-{
-    virtio_snd_priv_t *p = vsnd_priv(vsnd);
-
-    pthread_mutex_lock(&p->completed_mutex);
-
-    if (list_empty(&p->completed_queue)) {
-        pthread_mutex_unlock(&p->completed_mutex);
-        return NULL;
+#define VSND_IO_COMPLETE_POP_IMPL(VERB)                            \
+    static vsnd_buf_queue_node_t *vsnd_##VERB##_completed_pop(     \
+        virtio_snd_state_t *vsnd, uint64_t now_cycle)              \
+    {                                                              \
+        virtio_snd_priv_t *p = vsnd_priv(vsnd);                    \
+        pthread_mutex_lock(&p->VERB##_completed_mutex);            \
+        if (list_empty(&p->VERB##_completed_queue)) {              \
+            pthread_mutex_unlock(&p->VERB##_completed_mutex);      \
+            return NULL;                                           \
+        }                                                          \
+        vsnd_buf_queue_node_t *node = list_last_entry(             \
+            &p->VERB##_completed_queue, vsnd_buf_queue_node_t, q); \
+        if (vsnd_completion_due(p, node, now_cycle))               \
+            list_del(&node->q);                                    \
+        else                                                       \
+            node = NULL;                                           \
+        pthread_mutex_unlock(&p->VERB##_completed_mutex);          \
+        return node;                                               \
     }
 
-    vsnd_buf_queue_node_t *node =
-        list_last_entry(&p->completed_queue, vsnd_buf_queue_node_t, q);
-    if (vsnd_completion_due(p, node, now_cycle))
-        list_del(&node->q);
-    else
-        node = NULL;
-    pthread_mutex_unlock(&p->completed_mutex);
-    return node;
-}
+VSND_IO_COMPLETE_POP_IMPL(tx)
+// VSND_IO_COMPLETE_POP_IMPL(rx)
 
 static void vsnd_finish_node_locked(virtio_snd_prop_t *props,
                                     vsnd_buf_queue_node_t *node,
@@ -652,7 +667,7 @@ static void vsnd_reset_stream(virtio_snd_prop_t *props)
 
     /*
      * Once Pa_AbortStream succeeds, the callback no longer owns the stream
-     * state. Move all remaining host-owned requests to completed_queue.
+     * state. Move all remaining host-owned requests to tx_completed_queue.
      */
     vsnd_cancel_pending_and_wait(props, VSND_CANCEL_TX_QUIESCED);
 
@@ -747,13 +762,14 @@ static bool vsnd_guest_write(virtio_snd_state_t *vsnd,
 }
 
 // Only emulator thread can call this function.
-static bool virtio_snd_complete_tx_request(virtio_snd_state_t *vsnd,
-                                           uint32_t desc_idx,
-                                           uint64_t status_addr,
-                                           uint32_t completion_status,
-                                           uint32_t latency_bytes)
+static bool virtio_snd_complete_request(virtio_snd_state_t *vsnd,
+                                        uint32_t vsnd_queue_idx,
+                                        uint32_t desc_idx,
+                                        uint64_t status_addr,
+                                        uint32_t completion_status,
+                                        uint32_t latency_bytes)
 {
-    virtio_snd_queue_t *queue = &vsnd->queues[VSND_QUEUE_TX];
+    virtio_snd_queue_t *queue = &vsnd->queues[vsnd_queue_idx & 0x03];
     uint32_t *ram = vsnd->ram;
 
     if (!queue->ready || !queue->queue_num ||
@@ -810,7 +826,8 @@ static void vsnd_cancel_pending_and_wait(virtio_snd_prop_t *props,
      * quiesces TX processing before entering this function and discards
      * descriptors that were never taken from the old avail ring.
      */
-    if (mode == VSND_CANCEL_DRAIN_TX && props->vsnd)
+    if ((mode == VSND_CANCEL_DRAIN_TX || mode == VSND_CANCEL_DRAIN_RX) &&
+        props->vsnd)
         virtio_snd_process_tx_queue(props->vsnd);
 
     pthread_mutex_lock(&props->lock.lock);
@@ -912,7 +929,8 @@ static void virtio_snd_read_pcm_info_handler(
         SND_PCM_RATE
 #undef _
 
-        info[i].direction = VIRTIO_SND_D_OUTPUT;
+        /* FIXME: use a strcut to set the direction. */
+        info[i].direction = id == 1 ? VIRTIO_SND_D_INPUT : VIRTIO_SND_D_OUTPUT;
         info[i].channels_min = 1;
         info[i].channels_max = 1;
         memset(info[i].padding, 0, sizeof(info[i].padding));
@@ -941,7 +959,8 @@ static void virtio_snd_read_chmap_info_handler(
 
         memset(&info[i], 0, sizeof(info[i]));
         info[i].hdr.hda_fn_nid = 0;
-        info[i].direction = VIRTIO_SND_D_OUTPUT;
+        /* FIXME: use a strcut to set the direction. */
+        info[i].direction = id == 1 ? VIRTIO_SND_D_INPUT : VIRTIO_SND_D_OUTPUT;
         info[i].channels = 1;
         info[i].positions[0] = VIRTIO_SND_CHMAP_MONO;
 
@@ -1057,9 +1076,15 @@ static uint32_t virtio_snd_pcm_prepare(virtio_snd_state_t *vsnd,
     if (params.device == paNoDevice)
         goto prepare_failed;
 
-    PaError err =
+    PaError err = paNoError;
+    uint8_t direction = props->p.direction;
+    if (direction == VIRTIO_SND_D_OUTPUT)
         Pa_OpenStream(&props->pa_stream, NULL, &params, rate, period_frames,
                       paClipOff, virtio_snd_stream_cb, &props->v);
+    else if (direction == VIRTIO_SND_D_INPUT) {
+        Pa_OpenStream(&props->pa_stream, &params, NULL, rate, period_frames,
+                      paClipOff, virtio_snd_stream_cb, &props->v);
+    }
     if (err != paNoError) {
         rv_log_error("PortAudio Pa_OpenStream failed: %s",
                      Pa_GetErrorText(err));
@@ -1206,7 +1231,11 @@ static uint32_t virtio_snd_pcm_release(virtio_snd_state_t *vsnd,
         }
     }
 
-    vsnd_cancel_pending_and_wait(props, VSND_CANCEL_DRAIN_TX);
+    if (props->p.direction == VIRTIO_SND_D_OUTPUT)
+        vsnd_cancel_pending_and_wait(props, VSND_CANCEL_DRAIN_TX);
+    else
+        rv_log_error("pcm_release get not supported direction");
+
 
     /*
      * RELEASE must not complete until all pending PCM I/O messages have
@@ -1297,7 +1326,8 @@ static int virtio_snd_stream_cb(const void *input,
     return paContinue;
 }
 
-static int virtio_snd_tx_desc_handler(virtio_snd_state_t *vsnd,
+/* FIXME: use macros to shorten the code. */
+static int virtio_snd_rx_desc_handler(virtio_snd_state_t *vsnd,
                                       virtio_snd_queue_t *queue,
                                       uint32_t desc_idx,
                                       uint32_t *plen)
@@ -1329,7 +1359,9 @@ static int virtio_snd_tx_desc_handler(virtio_snd_state_t *vsnd,
 
     uint64_t total64 = 0;
     for (uint32_t i = 1; i + 1 < cnt; i++) {
-        if (chain[i].flags & VIRTIO_DESC_F_WRITE)
+        if (!(chain[i].flags &
+              VIRTIO_DESC_F_WRITE)) /* Data descriptors in RX queue are all
+                                       writable. */
             return -1;
         total64 += chain[i].len;
         if (total64 > VSND_PCM_BUFFER_BYTES_MAX ||
@@ -1350,7 +1382,7 @@ static int virtio_snd_tx_desc_handler(virtio_snd_state_t *vsnd,
     virtio_snd_prop_t *props = &p->props[stream_id];
     pthread_mutex_lock(&props->lock.lock);
     bool accepting = !props->lock.releasing &&
-                     vsnd_stream_accepts_tx(props->pp.hdr.hdr.code);
+                     vsnd_stream_sccepts_io(props->pp.hdr.hdr.code);
     uint32_t period_bytes = props->pp.period_bytes;
     uint32_t buffer_bytes = props->pp.buffer_bytes;
 
@@ -1422,7 +1454,151 @@ static int virtio_snd_tx_desc_handler(virtio_snd_state_t *vsnd,
     pthread_mutex_lock(&props->lock.lock);
     props->lock.inflight_count++;
     accepting = !props->lock.releasing &&
-                vsnd_stream_accepts_tx(props->pp.hdr.hdr.code);
+                vsnd_stream_sccepts_io(props->pp.hdr.hdr.code);
+
+    queue_has_room = node->len <= props->pp.buffer_bytes &&
+                     props->lock.pending_pcm_bytes <=
+                         (size_t) props->pp.buffer_bytes - node->len;
+
+    if (accepting && queue_has_room) {
+        vsnd_queue_push(props, node);
+        props->lock.pending_pcm_bytes += node->len;
+    } else {
+        uint32_t status = accepting ? VIRTIO_SND_S_IO_ERR : VIRTIO_SND_S_OK;
+        node->len = 0; /* never played, so returned without pacing */
+        vsnd_finish_node_locked(props, node, status, 0);
+    }
+    pthread_mutex_unlock(&props->lock.lock);
+
+    return 0;
+}
+
+static int virtio_snd_tx_desc_handler(virtio_snd_state_t *vsnd,
+                                      virtio_snd_queue_t *queue,
+                                      uint32_t desc_idx,
+                                      uint32_t *plen)
+{
+    struct virtq_desc chain[VSND_QUEUE_NUM_MAX];
+    uint32_t cnt = 0;
+    *plen = 0;
+    if (!vsnd_collect_desc_chain(vsnd, queue, desc_idx, chain, &cnt))
+        return -1;
+    if (cnt < 3)
+        return -1;
+
+    struct virtq_desc *xfer_desc = &chain[0];
+    struct virtq_desc *status_desc = &chain[cnt - 1];
+    if (xfer_desc->flags & VIRTIO_DESC_F_WRITE)
+        return -1;
+    if (!(status_desc->flags & VIRTIO_DESC_F_WRITE))
+        return -1;
+    if (xfer_desc->len < sizeof(virtio_snd_pcm_xfer_t) ||
+        status_desc->len < sizeof(virtio_snd_pcm_status_t))
+        return -1;
+
+    virtio_snd_pcm_xfer_t xfer;
+    if (!vsnd_guest_read(vsnd, xfer_desc->addr, &xfer, sizeof(xfer)))
+        return -1;
+    if (!vsnd_guest_range_ok(status_desc->addr,
+                             sizeof(virtio_snd_pcm_status_t)))
+        return -1;
+
+    uint64_t total64 = 0;
+    for (uint32_t i = 1; i + 1 < cnt; i++) {
+        if (chain[i].flags & VIRTIO_DESC_F_WRITE)
+            return -1;
+        total64 += chain[i].len;
+        if (total64 > VSND_PCM_BUFFER_BYTES_MAX ||
+            !vsnd_guest_range_ok(chain[i].addr, chain[i].len))
+            return -1;
+    }
+
+    uint32_t stream_id = xfer.stream_id;
+
+    if (stream_id >= VSND_DEV_CNT_MAX) {
+        if (!vsnd_queue_completion(vsnd, desc_idx, status_desc->addr, stream_id,
+                                   VIRTIO_SND_S_IO_ERR, 0))
+            return -1;
+        return 0;
+    }
+
+    virtio_snd_priv_t *p = vsnd_priv(vsnd);
+    virtio_snd_prop_t *props = &p->props[stream_id];
+    pthread_mutex_lock(&props->lock.lock);
+    bool accepting = !props->lock.releasing &&
+                     vsnd_stream_sccepts_io(props->pp.hdr.hdr.code);
+    uint32_t period_bytes = props->pp.period_bytes;
+    uint32_t buffer_bytes = props->pp.buffer_bytes;
+
+    bool queue_has_room =
+        total64 <= buffer_bytes && props->lock.pending_pcm_bytes <=
+                                       (size_t) buffer_bytes - (size_t) total64;
+
+    pthread_mutex_unlock(&props->lock.lock);
+
+    if (!accepting || total64 == 0) {
+        if (!vsnd_queue_completion(vsnd, desc_idx, status_desc->addr, stream_id,
+                                   VIRTIO_SND_S_OK, 0))
+            return -1;
+        return 0;
+    }
+
+    if (total64 > period_bytes) {
+        if (!vsnd_queue_completion(vsnd, desc_idx, status_desc->addr, stream_id,
+                                   VIRTIO_SND_S_BAD_MSG, 0))
+            return -1;
+        return 0;
+    }
+
+    if (!queue_has_room) {
+        if (!vsnd_queue_completion(vsnd, desc_idx, status_desc->addr, stream_id,
+                                   VIRTIO_SND_S_IO_ERR, 0))
+            return -1;
+        return 0;
+    }
+
+    vsnd_buf_queue_node_t *node = calloc(1, sizeof(*node));
+    if (!node) {
+        rv_log_error("virtio-snd: cannot allocate TX request node");
+        virtio_snd_set_fail(vsnd);
+        return -1;
+    }
+    node->addr = malloc((size_t) total64);
+
+    if (!node->addr) {
+        rv_log_error("virtio-snd: cannot allocate %" PRIu64
+                     " bytes for TX request",
+                     total64);
+        node->desc_idx = desc_idx;
+        node->status_addr = status_desc->addr;
+        node->stream_id = stream_id;
+        node->completion_status = VIRTIO_SND_S_IO_ERR;
+        node->latency_bytes = 0;
+        vsnd_completed_push(vsnd, node);
+        return 0;
+    }
+
+    uint32_t offset = 0;
+    for (uint32_t i = 1; i + 1 < cnt; i++) {
+        void *payload = vsnd_guest_ptr(vsnd, chain[i].addr, chain[i].len);
+        if (!payload) {
+            vsnd_free_node(node);
+            return -1;
+        }
+        memcpy(node->addr + offset, payload, chain[i].len);
+        offset += chain[i].len;
+    }
+
+    node->len = (uint32_t) total64;
+    node->desc_idx = desc_idx;
+    node->status_addr = status_desc->addr;
+    node->stream_id = stream_id;
+    node->completion_status = VIRTIO_SND_S_OK;
+
+    pthread_mutex_lock(&props->lock.lock);
+    props->lock.inflight_count++;
+    accepting = !props->lock.releasing &&
+                vsnd_stream_sccepts_io(props->pp.hdr.hdr.code);
 
     queue_has_room = node->len <= props->pp.buffer_bytes &&
                      props->lock.pending_pcm_bytes <=
@@ -1629,6 +1805,8 @@ static vsnd_virtq_cb virtio_snd_queue_op(int index)
         return virtio_snd_ctrl_desc_handler;
     case VSND_QUEUE_TX:
         return virtio_snd_tx_desc_handler;
+    case VSND_QUEUE_RX:
+        return virtio_snd_rx_desc_handler;
     default:
         return NULL;
     }
@@ -1638,12 +1816,12 @@ static void virtio_queue_notify_handler(virtio_snd_state_t *vsnd, int index)
 {
     uint32_t *ram = vsnd->ram;
     virtio_snd_queue_t *queue = &vsnd->queues[index];
-    bool async_tx = index == VSND_QUEUE_TX;
+    bool async_io = index == VSND_QUEUE_TX || index == VSND_QUEUE_RX;
     uint32_t status = __atomic_load_n(&vsnd->status, __ATOMIC_ACQUIRE);
     if (status & VIRTIO_STATUS_DEVICE_NEEDS_RESET)
         return;
     if (!((status & VIRTIO_STATUS_DRIVER_OK) && queue->ready)) {
-        if (async_tx)
+        if (async_io)
             return;
         virtio_snd_set_fail(vsnd);
         return;
@@ -1666,7 +1844,7 @@ static void virtio_queue_notify_handler(virtio_snd_state_t *vsnd, int index)
     if (queue->last_avail == new_avail)
         return;
 
-    uint16_t new_used = async_tx ? 0 : ram[queue->queue_used] >> 16;
+    uint16_t new_used = async_io ? 0 : ram[queue->queue_used] >> 16;
     while (queue->last_avail != new_avail) {
         uint16_t queue_idx = queue->last_avail % queue->queue_num;
         uint32_t avail_word = queue->queue_avail + 1 + queue_idx / 2;
@@ -1684,7 +1862,7 @@ static void virtio_queue_notify_handler(virtio_snd_state_t *vsnd, int index)
             virtio_snd_set_fail(vsnd);
             return;
         }
-        if (async_tx) {
+        if (async_io) {
             queue->last_avail++;
             continue;
         }
@@ -1701,7 +1879,7 @@ static void virtio_queue_notify_handler(virtio_snd_state_t *vsnd, int index)
         new_used++;
     }
 
-    if (async_tx)
+    if (async_io)
         return;
     uint32_t used_word =
         (ram[queue->queue_used] & MASK(16)) | ((uint32_t) new_used << 16);
@@ -1712,37 +1890,40 @@ static void virtio_queue_notify_handler(virtio_snd_state_t *vsnd, int index)
                           __ATOMIC_RELEASE);
 }
 
-static void virtio_snd_process_tx_queue(virtio_snd_state_t *vsnd)
-{
-    virtio_snd_priv_t *p = vsnd_priv(vsnd);
-    pthread_mutex_lock(&p->tx_process_mutex);
-    virtio_queue_notify_handler(vsnd, VSND_QUEUE_TX);
-    pthread_mutex_unlock(&p->tx_process_mutex);
-}
-
-static void *virtio_snd_tx_thread(void *arg)
-{
-    virtio_snd_state_t *vsnd = (virtio_snd_state_t *) arg;
-    virtio_snd_priv_t *p = vsnd_priv(vsnd);
-
-    for (;;) {
-        pthread_mutex_lock(&p->tx_mutex);
-
-        while (!p->tx_ev_notify && !p->tx_thread_stop)
-            pthread_cond_wait(&p->tx_cond, &p->tx_mutex);
-
-        if (p->tx_thread_stop) {
-            pthread_mutex_unlock(&p->tx_mutex);
-            break;
-        }
-
-        p->tx_ev_notify = false;
-        pthread_mutex_unlock(&p->tx_mutex);
-        virtio_snd_process_tx_queue(vsnd);
+#define VSND_PROCESS_IO_QUEUE_IMPL(VERB, queue_idx)                         \
+    static void virtio_snd_process_##VERB##_queue(virtio_snd_state_t *vsnd) \
+    {                                                                       \
+        virtio_snd_priv_t *p = vsnd_priv(vsnd);                             \
+        pthread_mutex_lock(&p->VERB##_process_mutex);                       \
+        virtio_queue_notify_handler(vsnd, queue_idx);                       \
+        pthread_mutex_unlock(&p->VERB##_process_mutex);                     \
     }
 
-    return NULL;
-}
+VSND_PROCESS_IO_QUEUE_IMPL(tx, VSND_QUEUE_TX)
+VSND_PROCESS_IO_QUEUE_IMPL(rx, VSND_QUEUE_RX)
+
+#define VIRTIO_SND_IO_THREAD_IMPL(VERB)                               \
+    static void *virtio_snd_##VERB##_thread(void *arg)                \
+    {                                                                 \
+        virtio_snd_state_t *vsnd = (virtio_snd_state_t *) arg;        \
+        virtio_snd_priv_t *p = vsnd_priv(vsnd);                       \
+        for (;;) {                                                    \
+            pthread_mutex_lock(&p->VERB##_mutex);                     \
+            while (!p->VERB##_ev_notify && !p->VERB##_thread_stop)    \
+                pthread_cond_wait(&p->VERB##_cond, &p->VERB##_mutex); \
+            if (p->VERB##_thread_stop) {                              \
+                pthread_mutex_unlock(&p->VERB##_mutex);               \
+                break;                                                \
+            }                                                         \
+            p->VERB##_ev_notify = false;                              \
+            pthread_mutex_unlock(&p->VERB##_mutex);                   \
+            virtio_snd_process_##VERB##_queue(vsnd);                  \
+        }                                                             \
+        return NULL;                                                  \
+    }
+
+VIRTIO_SND_IO_THREAD_IMPL(tx)
+VIRTIO_SND_IO_THREAD_IMPL(rx)
 
 static uint32_t virtio_snd_config_read(virtio_snd_state_t *vsnd,
                                        uint32_t word_offset)
@@ -1935,8 +2116,14 @@ void virtio_snd_write(virtio_snd_state_t *vsnd, uint32_t addr, uint32_t value)
         case VSND_QUEUE_EVT:
             break;
 
-        case VSND_QUEUE_RX:
+        case VSND_QUEUE_RX: {
+            virtio_snd_priv_t *p = vsnd_priv(vsnd);
+            pthread_mutex_lock(&p->rx_mutex);
+            p->rx_ev_notify = true;
+            pthread_cond_signal(&p->rx_cond);
+            pthread_mutex_unlock(&p->rx_mutex);
             break;
+        }
 
         default:
             break;
@@ -1991,6 +2178,16 @@ void virtio_snd_reset(virtio_snd_state_t *vsnd)
     virtio_snd_update_status(vsnd, 0);
 }
 
+#define VSND_RESET_IO_THREAD_STATUS(VERB)       \
+    do {                                        \
+        pthread_mutex_lock(&p->VERB##_mutex);   \
+        p->VERB##_thread_stop = true;           \
+        pthread_cond_signal(&p->VERB##_cond);   \
+        pthread_mutex_unlock(&p->VERB##_mutex); \
+        pthread_join(p->VERB##_thread, NULL);   \
+        p->VERB##_thread_started = false;       \
+    } while (0)
+
 bool virtio_snd_init(virtio_snd_state_t *vsnd)
 {
     if (!vsnd || !vsnd->priv)
@@ -2012,12 +2209,28 @@ bool virtio_snd_init(virtio_snd_state_t *vsnd)
         p->props[i].vsnd = vsnd;
     if (pthread_create(&p->tx_thread, NULL, virtio_snd_tx_thread, vsnd) != 0) {
         rv_log_error("cannot create virtio-snd TX thread");
-        Pa_Terminate();
-        p->pa_initialized = false;
-        return false;
+        goto io_err;
     }
     p->tx_thread_started = true;
+
+    if (pthread_create(&p->rx_thread, NULL, virtio_snd_rx_thread, vsnd) != 0) {
+        rv_log_error("cannot create virtio-snd RX thread");
+        goto io_err;
+    }
+    p->rx_thread_started = true;
+
     return true;
+
+io_err:
+    /* deal with created TX thread */
+    if (p->tx_thread_started) {
+        VSND_RESET_IO_THREAD_STATUS(tx);
+    }
+
+    Pa_Terminate();
+    p->pa_initialized = false;
+
+    return false;
 }
 
 virtio_snd_state_t *vsnd_new(void)
@@ -2027,78 +2240,81 @@ virtio_snd_state_t *vsnd_new(void)
 
     virtio_snd_priv_t *p = calloc(1, sizeof(*p));
     if (!p) {
-        free(vsnd);
-        return NULL;
+        goto virtio_snd_priv_t_err;
     }
 
-    p->config.jacks = 1;
-    p->config.streams = 1;
-    p->config.chmaps = 1;
+    p->config.jacks = 2;
+    p->config.streams = 2;
+    p->config.chmaps = 2;
     p->config.controls = 0;
 
-    if (pthread_mutex_init(&p->tx_mutex, NULL)) {
-        free(p);
-        free(vsnd);
-        return NULL;
+    if (pthread_mutex_init(&p->tx_mutex, NULL) ||
+        pthread_mutex_init(&p->rx_mutex, NULL)) {
+        goto thread_mutex_err;
     }
 
-    if (pthread_cond_init(&p->tx_cond, NULL)) {
-        pthread_mutex_destroy(&p->tx_mutex);
-        free(p);
-        free(vsnd);
-        return NULL;
+    if (pthread_cond_init(&p->tx_cond, NULL) ||
+        pthread_cond_init(&p->rx_cond, NULL)) {
+        goto cond_err;
     }
 
-    if (pthread_mutex_init(&p->tx_process_mutex, NULL)) {
-        pthread_cond_destroy(&p->tx_cond);
-        pthread_mutex_destroy(&p->tx_mutex);
-        free(p);
-        free(vsnd);
-        return NULL;
+    if (pthread_mutex_init(&p->tx_process_mutex, NULL) ||
+        pthread_mutex_init(&p->rx_process_mutex, NULL)) {
+        goto process_mutex_err;
     }
 
-    INIT_LIST_HEAD(&p->completed_queue);
-    if (pthread_mutex_init(&p->completed_mutex, NULL)) {
-        pthread_mutex_destroy(&p->tx_process_mutex);
-        pthread_cond_destroy(&p->tx_cond);
-        pthread_mutex_destroy(&p->tx_mutex);
-        free(p);
-        free(vsnd);
-        return NULL;
+    INIT_LIST_HEAD(&p->tx_completed_queue);
+    INIT_LIST_HEAD(&p->rx_completed_queue);
+    if (pthread_mutex_init(&p->tx_completed_mutex, NULL) ||
+        pthread_mutex_init(&p->rx_completed_mutex, NULL)) {
+        goto completed_queue_err;
     }
 
     for (uint32_t i = 0; i < VSND_DEV_CNT_MAX; i++) {
         if (!vsnd_init_prop(&p->props[i])) {
             for (uint32_t j = 0; j < i; j++)
                 vsnd_destroy_prop(&p->props[j]);
-            pthread_mutex_destroy(&p->completed_mutex);
-            pthread_mutex_destroy(&p->tx_process_mutex);
-            pthread_cond_destroy(&p->tx_cond);
-            pthread_mutex_destroy(&p->tx_mutex);
-            free(p);
-            free(vsnd);
-            return NULL;
+            goto vsnd_props_err;
         }
     }
 
     vsnd->priv = p;
     return vsnd;
+
+vsnd_props_err:
+    pthread_mutex_destroy(&p->tx_completed_mutex);
+    pthread_mutex_destroy(&p->rx_completed_mutex);
+completed_queue_err:
+    pthread_mutex_destroy(&p->tx_process_mutex);
+    pthread_mutex_destroy(&p->rx_process_mutex);
+process_mutex_err:
+    pthread_cond_destroy(&p->tx_cond);
+    pthread_cond_destroy(&p->rx_cond);
+cond_err:
+    pthread_mutex_destroy(&p->tx_mutex);
+    pthread_mutex_destroy(&p->rx_mutex);
+thread_mutex_err:
+    free(p);
+virtio_snd_priv_t_err:
+    free(vsnd);
+    return NULL;
 }
 
-static void vsnd_clear_completed_queue(virtio_snd_priv_t *p)
-{
-    pthread_mutex_lock(&p->completed_mutex);
-
-    while (!list_empty(&p->completed_queue)) {
-        vsnd_buf_queue_node_t *node =
-            list_last_entry(&p->completed_queue, vsnd_buf_queue_node_t, q);
-
-        list_del(&node->q);
-        vsnd_free_node(node);
+#define VSND_CLEAR_IO_COMPLETED_QUEUE_IMPL(VERB)                          \
+    static void vsnd_clear_##VERB##_completed_queue(virtio_snd_priv_t *p) \
+    {                                                                     \
+        pthread_mutex_lock(&p->VERB##_completed_mutex);                   \
+        while (!list_empty(&p->VERB##_completed_queue)) {                 \
+            vsnd_buf_queue_node_t *node = list_last_entry(                \
+                &p->VERB##_completed_queue, vsnd_buf_queue_node_t, q);    \
+            list_del(&node->q);                                           \
+            vsnd_free_node(node);                                         \
+        }                                                                 \
+        pthread_mutex_unlock(&p->VERB##_completed_mutex);                 \
     }
 
-    pthread_mutex_unlock(&p->completed_mutex);
-}
+VSND_CLEAR_IO_COMPLETED_QUEUE_IMPL(tx)
+VSND_CLEAR_IO_COMPLETED_QUEUE_IMPL(rx)
 
 void vsnd_delete(virtio_snd_state_t *vsnd)
 {
@@ -2109,12 +2325,10 @@ void vsnd_delete(virtio_snd_state_t *vsnd)
 
     if (p) {
         if (p->tx_thread_started) {
-            pthread_mutex_lock(&p->tx_mutex);
-            p->tx_thread_stop = true;
-            pthread_cond_signal(&p->tx_cond);
-            pthread_mutex_unlock(&p->tx_mutex);
-            pthread_join(p->tx_thread, NULL);
-            p->tx_thread_started = false;
+            VSND_RESET_IO_THREAD_STATUS(tx);
+        }
+        if (p->rx_thread_started) {
+            VSND_RESET_IO_THREAD_STATUS(rx);
         }
 
         for (uint32_t i = 0; i < VSND_DEV_CNT_MAX; i++)
@@ -2125,11 +2339,20 @@ void vsnd_delete(virtio_snd_state_t *vsnd)
             p->pa_initialized = false;
         }
 
-        vsnd_clear_completed_queue(p);
-        pthread_mutex_destroy(&p->completed_mutex);
-        pthread_mutex_destroy(&p->tx_process_mutex);
-        pthread_cond_destroy(&p->tx_cond);
-        pthread_mutex_destroy(&p->tx_mutex);
+        vsnd_clear_tx_completed_queue(p);
+        vsnd_clear_rx_completed_queue(p);
+        pthread_mutex_destroy(&p->tx_completed_mutex);
+        pthread_mutex_destroy(&p->rx_completed_mutex);
+#define _(VERB)                                          \
+    do {                                                 \
+        pthread_mutex_destroy(&p->VERB##_process_mutex); \
+        pthread_cond_destroy(&p->VERB##_cond);           \
+        pthread_mutex_destroy(&p->VERB##_mutex);         \
+    } while (0)
+
+        _(tx);
+        _(rx);
+#undef _
         free(p);
     }
 
@@ -2141,12 +2364,12 @@ void virtio_snd_refresh_queue(virtio_snd_state_t *vsnd, uint64_t now_cycle)
     if (!vsnd || !vsnd->priv)
         return;
     for (;;) {
-        vsnd_buf_queue_node_t *node = vsnd_completed_pop(vsnd, now_cycle);
+        vsnd_buf_queue_node_t *node = vsnd_tx_completed_pop(vsnd, now_cycle);
         if (!node)
             break;
-        virtio_snd_complete_tx_request(vsnd, node->desc_idx, node->status_addr,
-                                       node->completion_status,
-                                       node->latency_bytes);
+        virtio_snd_complete_request(vsnd, VSND_QUEUE_TX, node->desc_idx,
+                                    node->status_addr, node->completion_status,
+                                    node->latency_bytes);
         vsnd_free_node(node);
     }
 }
